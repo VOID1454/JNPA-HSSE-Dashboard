@@ -533,3 +533,304 @@ def render(client, raw_attendance, role, user_id):
                     except Exception as exc:
                         st.error(f"Could not save manpower: {exc}")
         st.caption("Set eligible training requirements in the existing 'Training compliance' Admin editor.")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Live Supabase training gap integration
+
+TERMINALS.update({"BPCL", "JSW"})
+
+
+def load_live_gap(client):
+    rows = []
+    offset = 0
+
+    while True:
+        response = (
+            client.table("training_gap_summary")
+            .select("*")
+            .order("organisation")
+            .order("training_topic")
+            .range(offset, offset + 999)
+            .execute()
+        )
+
+        chunk = response.data or []
+        rows.extend(chunk)
+
+        if len(chunk) < 1000:
+            break
+
+        offset += len(chunk)
+
+    return pd.DataFrame(rows)
+
+
+def render(client, raw_attendance, role, user_id):
+
+    st.header("JNPA HSSE - Training Gap Analysis")
+
+    st.caption(
+        "Live Supabase data | Organisation-wise and "
+        "Training topic-wise analysis"
+    )
+
+    try:
+        df = load_live_gap(client)
+
+        if df.empty:
+            st.warning("No training gap data available.")
+            return
+
+    except Exception as exc:
+        st.error(f"Unable to load training gap data: {exc}")
+        return
+
+    df = df.rename(columns={
+        "training_topic": "topic",
+        "eligible_training": "required",
+        "provisional_completed": "credited",
+        "provisional_pending": "pending",
+        "total_participation": "recorded"
+    })
+
+    df["category"] = df["organisation"].map(org_category)
+
+    st.warning(
+        "Training credits and pending requirements are "
+        "provisional. Individual eligibility and course "
+        "completion require verification."
+    )
+
+    category = st.selectbox(
+        "Organisation category",
+        ["All", "Terminals", "Tank Farms", "Others"]
+    )
+
+    if category != "All":
+        df = df[df["category"] == category]
+
+    organisations = st.multiselect(
+        "Select organisations",
+        sorted(df["organisation"].unique())
+    )
+
+    if organisations:
+        df = df[df["organisation"].isin(organisations)]
+
+    topics = st.multiselect(
+        "Select training topics",
+        sorted(df["topic"].unique())
+    )
+
+    if topics:
+        df = df[df["topic"].isin(topics)]
+
+    if df.empty:
+        st.info("No eligibility targets for this selection.")
+        return
+
+    manpower = df.groupby("organisation")[
+        "total_manpower"
+    ].max().sum()
+
+    required = df["required"].sum()
+    credited = df["credited"].sum()
+    pending = df["pending"].sum()
+
+    a, b, c, d = st.columns(4)
+
+    a.metric("Total manpower", f"{manpower:,}")
+    b.metric("Eligible training", f"{required:,}")
+    c.metric("Provisional completed", f"{credited:,}")
+    d.metric("Provisional pending", f"{pending:,}")
+
+    st.caption(
+        "Unclassified manpower: "
+        f"{df.groupby('organisation')['unclassified_manpower'].max().sum():,}"
+    )
+
+    org_summary = df.groupby(
+        "organisation", as_index=False
+    ).agg(
+        Manpower=("total_manpower", "max"),
+        required=("required", "sum"),
+        credited=("credited", "sum"),
+        pending=("pending", "sum"),
+        recorded=("recorded", "sum")
+    )
+
+    topic_summary = df.groupby(
+        "topic", as_index=False
+    )[["required", "credited", "pending"]].sum()
+
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "Organisation-wise",
+        "Training topic-wise",
+        "Pending training matrix",
+        "Download reports"
+    ])
+
+    with tab1:
+
+        st.dataframe(
+            org_summary,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        records = org_summary.to_dict("records")
+
+        for i in range(0, len(records), 3):
+            cols = st.columns(3)
+
+            for col, item in zip(cols, records[i:i+3]):
+                with col:
+                    st.plotly_chart(
+                        pie_chart(
+                            item["credited"],
+                            item["pending"],
+                            item["organisation"]
+                        ),
+                        use_container_width=True,
+                        key=f"live_org_{item['organisation']}"
+                    )
+
+    with tab2:
+
+        st.dataframe(
+            topic_summary,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        records = topic_summary.to_dict("records")
+
+        for i in range(0, len(records), 3):
+            cols = st.columns(3)
+
+            for col, item in zip(cols, records[i:i+3]):
+                with col:
+                    st.plotly_chart(
+                        pie_chart(
+                            item["credited"],
+                            item["pending"],
+                            item["topic"]
+                        ),
+                        use_container_width=True,
+                        key=f"live_topic_{item['topic']}"
+                    )
+
+    with tab3:
+
+        matrix = df.pivot_table(
+            index="topic",
+            columns="organisation",
+            values="pending",
+            aggfunc="sum"
+        )
+
+        st.dataframe(
+            matrix,
+            use_container_width=True
+        )
+
+        st.dataframe(
+            df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+    with tab4:
+
+        org_export = org_summary.rename(columns={
+            "organisation": "Organisation",
+            "required": "Eligible training",
+            "credited": "Credited",
+            "pending": "Pending",
+            "recorded": "Mapped participation"
+        })
+
+        topic_export = topic_summary.rename(columns={
+            "topic": "Training topic",
+            "required": "Eligible training",
+            "credited": "Credited",
+            "pending": "Pending"
+        })
+
+        output = io.BytesIO()
+
+        with pd.ExcelWriter(
+            output, engine="openpyxl"
+        ) as writer:
+
+            org_export.to_excel(
+                writer,
+                sheet_name="Organisations",
+                index=False
+            )
+
+            topic_export.to_excel(
+                writer,
+                sheet_name="Training Topics",
+                index=False
+            )
+
+            df.to_excel(
+                writer,
+                sheet_name="Detailed Analysis",
+                index=False
+            )
+
+            matrix.to_excel(
+                writer,
+                sheet_name="Pending Matrix"
+            )
+
+        st.download_button(
+            "Download Excel Report",
+            output.getvalue(),
+            "JNPA_Training_Gap.xlsx"
+        )
+
+        try:
+            st.download_button(
+                "Download PowerPoint Report",
+                build_ppt(org_export, topic_export, df),
+                "JNPA_Training_Gap.pptx"
+            )
+        except Exception as exc:
+            st.warning(f"PowerPoint export: {exc}")
+
+        try:
+            st.download_button(
+                "Download PDF Report",
+                build_pdf(org_export, topic_export),
+                "JNPA_Training_Gap.pdf"
+            )
+        except Exception as exc:
+            st.warning(f"PDF export: {exc}")
