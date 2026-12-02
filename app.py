@@ -63,7 +63,7 @@ with st.sidebar:
   except Exception:pass
   st.session_state.session=None
   st.rerun()
- page=st.radio("Module",["Executive dashboard","Organisations","Participants","Training analytics","Training compliance","Data management","Data quality","Staff access"])
+ page=st.radio("Module",["Executive dashboard","Organisations","Participants","Training analytics","Training compliance","Training gap analysis","Data management","Data quality","Staff access"])
  if page=="Staff access" and role!="admin":
   st.warning("Only Admin can view staff access.")
   st.stop()
@@ -195,6 +195,9 @@ elif page=="Training analytics":
  with r:visual(a.head(10),"course","Attendances","Course share","pie")
  matrix=pd.crosstab(f.organisation,f.course).reset_index()
  st.dataframe(matrix,use_container_width=True);csv_button(matrix,"organisation_course_matrix.csv")
+elif page=="Training gap analysis":
+ from training_gap_page import render
+ render(c, d, role, user.id)
 elif page=="Training compliance":
  st.subheader("Training Compliance Dashboard")
  st.caption("Compliance is based on Admin-entered organisation/course targets, not inferred from attendance. Completed means distinct valid 10-digit contacts with at least one matching training record.")
