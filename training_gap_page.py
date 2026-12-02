@@ -601,6 +601,28 @@ def render(client, raw_attendance, role, user_id):
 
     try:
         df = load_live_gap(client)
+        def fetch_rows(table, fields, order):
+            rows = []
+            while True:
+                chunk = client.table(table).select(fields).order(order).range(len(rows), len(rows)+999).execute().data or []
+                rows.extend(chunk)
+                if len(chunk) < 1000:
+                    return pd.DataFrame(rows, columns=fields.split(","))
+        aliases = fetch_rows("organisation_aliases", "alias,organisation,category", "alias")
+        courses = fetch_rows("training_aliases", "alias,course", "alias")
+        raw = fetch_rows("training", "id,organisation,organisation_raw,course", "id")
+        def key(v):
+            return " ".join(str(v).upper().split()) if pd.notna(v) else ""
+        om = dict(zip(aliases.alias.map(key), aliases.organisation))
+        cm = dict(zip(courses.alias.map(key), courses.course))
+        known = {key(x):x for x in df.organisation}
+        for x in df.training_topic.unique():
+            cm.setdefault(key(x), x)
+        def resolve(a,b):
+            return known.get(key(om.get(key(a)) or om.get(key(b)) or key(a) or key(b)), "Others")
+        att = pd.DataFrame({"organisation":[resolve(a,b) for a,b in zip(raw.organisation,raw.organisation_raw)], "topic":[cm.get(key(x),key(x) or "Unspecified") for x in raw.course]})
+        att["category"] = att.organisation.map(org_category)
+        att["mapped"] = att.topic.isin(df.training_topic.unique())
 
         if df.empty:
             st.warning("No training gap data available.")
@@ -633,26 +655,28 @@ def render(client, raw_attendance, role, user_id):
 
     if category != "All":
         df = df[df["category"] == category]
+        att = att[att.category == category]
 
     organisations = st.multiselect(
         "Select organisations",
-        sorted(df["organisation"].unique())
+        sorted(set(df.organisation) | set(att.organisation))
     )
 
     if organisations:
         df = df[df["organisation"].isin(organisations)]
+        att = att[att.organisation.isin(organisations)]
 
     topics = st.multiselect(
         "Select training topics",
-        sorted(df["topic"].unique())
+        sorted(set(df.topic) | set(att.topic))
     )
 
     if topics:
         df = df[df["topic"].isin(topics)]
+        att = att[att.topic.isin(topics)]
 
     if df.empty:
-        st.info("No eligibility targets for this selection.")
-        return
+        st.info("No eligibility targets for this selection; participation only.")
 
     manpower = df.groupby("organisation")[
         "total_manpower"
@@ -662,12 +686,13 @@ def render(client, raw_attendance, role, user_id):
     credited = df["credited"].sum()
     pending = df["pending"].sum()
 
-    a, b, c, d = st.columns(4)
+    a, b, c, d, e = st.columns(5)
+    e.metric("Total participation", f"{len(att):,}")
 
-    a.metric("Total manpower", f"{manpower:,}")
-    b.metric("Eligible training", f"{required:,}")
-    c.metric("Provisional completed", f"{credited:,}")
-    d.metric("Provisional pending", f"{pending:,}")
+    a.metric("Total manpower", f"{manpower:,}" if not df.empty else "N/A")
+    b.metric("Eligible training", f"{required:,}" if not df.empty else "N/A")
+    c.metric("Provisional completed", f"{credited:,}" if not df.empty else "N/A")
+    d.metric("Provisional pending", f"{pending:,}" if not df.empty else "N/A")
 
     st.caption(
         "Unclassified manpower: "
@@ -688,6 +713,17 @@ def render(client, raw_attendance, role, user_id):
         "topic", as_index=False
     )[["required", "credited", "pending"]].sum()
 
+    participation = att.groupby("organisation").agg(total=("topic","size"), mapped=("mapped","sum")).reset_index()
+    participation["unmapped"] = participation.total - participation.mapped
+    display_org = org_summary.merge(participation, on="organisation", how="outer")
+    for field in ["total","mapped","unmapped"]:
+        display_org[field] = display_org[field].fillna(0).astype(int)
+    display_org["Category"] = display_org.organisation.map(org_category)
+    display_org = display_org.rename(columns={"organisation":"Organisation","Manpower":"Total manpower","required":"Eligible training","credited":"Provisional completed","pending":"Provisional pending","recorded":"Mapped participation (gap view)","total":"Total participation","mapped":"Mapped topic participation","unmapped":"Unmapped participation"})
+    display_topic = topic_summary.merge(att.groupby("topic").size().rename("Total participation"), on="topic", how="outer")
+    display_topic["Total participation"] = display_topic["Total participation"].fillna(0).astype(int)
+    display_topic = display_topic.rename(columns={"topic":"Training topic","required":"Eligible training","credited":"Provisional completed","pending":"Provisional pending"})
+    st.caption("Page filters apply to these reports; sidebar participant and date filters do not apply to the live gap view.")
     tab1, tab2, tab3, tab4 = st.tabs([
         "Organisation-wise",
         "Training topic-wise",
@@ -698,7 +734,7 @@ def render(client, raw_attendance, role, user_id):
     with tab1:
 
         st.dataframe(
-            org_summary,
+            display_org,
             use_container_width=True,
             hide_index=True
         )
@@ -723,7 +759,7 @@ def render(client, raw_attendance, role, user_id):
     with tab2:
 
         st.dataframe(
-            topic_summary,
+            display_topic,
             use_container_width=True,
             hide_index=True
         )
@@ -788,17 +824,19 @@ def render(client, raw_attendance, role, user_id):
             output, engine="openpyxl"
         ) as writer:
 
-            org_export.to_excel(
+            display_org.to_excel(
                 writer,
                 sheet_name="Organisations",
                 index=False
             )
 
-            topic_export.to_excel(
+            display_topic.to_excel(
                 writer,
                 sheet_name="Training Topics",
                 index=False
             )
+
+            att.groupby(["organisation","topic"]).size().rename("Participation").reset_index().to_excel(writer, sheet_name="Participation", index=False)
 
             df.to_excel(
                 writer,
@@ -817,6 +855,7 @@ def render(client, raw_attendance, role, user_id):
             "JNPA_Training_Gap.xlsx"
         )
 
+        st.caption("PowerPoint and PDF contain gap targets only; Excel includes all participation.")
         try:
             st.download_button(
                 "Download PowerPoint Report",
